@@ -29,20 +29,66 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 用於防止非同步競態條件（Race Condition）的序號計數器
     let displayRequestToken = 0;
 
-    // --- IndexedDB 設定 ---
+    // --- 工具函式 ---
+    function escapeHtml(str) {
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function escapeRegExp(str) {
+        return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    async function copyTextToClipboard(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (!ok) {
+            throw new Error('execCommand copy failed');
+        }
+    }
+
+    // --- IndexedDB 設定（含連線快取與阻塞提示） ---
     const DB_NAME = 'MyDiaryDatabase';
     const STORE_NAME = 'entries';
     const DB_VERSION = 1;
+    let dbInstance = null;
 
     function openDB() {
+        if (dbInstance) {
+            return Promise.resolve(dbInstance);
+        }
         return new Promise((resolve, reject) => {
             const request = indexedDB.open(DB_NAME, DB_VERSION);
             request.onerror = () => reject(request.error);
-            request.onsuccess = () => resolve(request.result);
+            request.onblocked = () => {
+                console.warn('IndexedDB 升級被其他分頁阻塞，請關閉其他分頁後再試。');
+            };
+            request.onsuccess = () => {
+                dbInstance = request.result;
+                dbInstance.onversionchange = () => {
+                    dbInstance.close();
+                    dbInstance = null;
+                };
+                resolve(dbInstance);
+            };
             request.onupgradeneeded = (event) => {
                 const db = event.target.result;
                 if (!db.objectStoreNames.contains(STORE_NAME)) {
-                    db.createObjectStore(STORE_NAME); // 以日期字串作為 Key
+                    db.createObjectStore(STORE_NAME);// 以日期字串作為 Key
                 }
             };
         });
@@ -96,16 +142,39 @@ document.addEventListener('DOMContentLoaded', async () => {
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(STORE_NAME, 'readwrite');
             const store = transaction.objectStore(STORE_NAME);
+            const trimmed = content.trim();
 
-            let request;
-            if (content.trim() === '') {
-                request = store.delete(date);
+            if (trimmed === '') {
+                store.delete(date);
             } else {
-                request = store.put(content.trim(), date);
+                store.put(trimmed, date);
             }
 
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('提交中止'));
+        });
+    }
+
+    // 單一提交批次寫入（用於匯入）
+    async function batchSaveDiariesToDB(entriesMap) {
+        const db = await openDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(STORE_NAME, 'readwrite');
+            const store = transaction.objectStore(STORE_NAME);
+
+            for (const [date, content] of entriesMap.entries()) {
+                const trimmed = String(content).trim();
+                if (trimmed === '') {
+                    store.delete(date);
+                } else {
+                    store.put(trimmed, date);
+                }
+            }
+
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('批次提交中止'));
         });
     }
 
@@ -114,9 +183,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(STORE_NAME, 'readwrite');
             const store = transaction.objectStore(STORE_NAME);
-            const request = store.delete(date);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
+            store.delete(date);
+
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('刪除提交中止'));
         });
     }
 
@@ -125,9 +196,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(STORE_NAME, 'readwrite');
             const store = transaction.objectStore(STORE_NAME);
-            const request = store.clear();
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
+            store.clear();
+
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('清除提交中止'));
         });
     }
 
@@ -248,7 +321,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             await saveDiaryEntryToDB(dateStr, content);
             await renderCalendar();
-            alert(content === '' ? '請輸入日記內容' : '日記已儲存/更新！');
+            alert(content === '' ? `內容為空，已刪除 ${dateStr} 的日記。` : '日記已儲存/更新！');
         } catch (error) {
             console.error('儲存失敗:', error);
             alert('儲存失敗，請檢查瀏覽器儲存空間或權限。');
@@ -286,7 +359,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         await renderCalendar();
     });
 
-    // [優化 2] 改用 DocumentFragment 批次渲染 DOM，大幅提升顯示速度
+    // DocumentFragment 批次渲染 + XSS 防護 + 正則跳脫
     function displayDiariesList(diaries, searchTerm = '') {
         resultsArea.innerHTML = '';
         copyBtn.style.display = 'inline-block';
@@ -299,48 +372,65 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         fragment.appendChild(statsEl);
 
-        // 統計區塊下方加一道分隔線，與日記清單區隔
-        // const topHr = document.createElement('hr');
-        // fragment.appendChild(topHr);
+        const safeSearchRegex = searchTerm
+            ? new RegExp(`(${escapeRegExp(escapeHtml(searchTerm))})`, 'gi')
+            : null;
+        const matchCountRegex = searchTerm
+            ? new RegExp(escapeRegExp(searchTerm), 'gi')
+            : null;
 
         keys.forEach(date => {
-            let content = diaries[date];
-            if (searchTerm) {
-                // 加上 'i' 旗標（ignore case），讓正規表達式不分大小寫
-                const regex = new RegExp(`(${searchTerm})`, 'gi');
+            const rawContent = diaries[date];
+            let safeHtmlContent = escapeHtml(rawContent).replace(/\r?\n/g, '<br>');
 
-                // 用原內容來計算符合次數與進行替換
-                const matches = content.match(regex);
+            if (searchTerm && matchCountRegex && safeSearchRegex) {
+                const matches = rawContent.match(matchCountRegex);
                 if (matches) {
                     matchCount += matches.length;
-                    // 使用正規表達式替換，並保留日記原本的大小寫外觀
-                    content = content.replace(regex, '<span class="highlight">$1</span>');
+                    safeHtmlContent = safeHtmlContent.replace(
+                        safeSearchRegex,
+                        '<span class="highlight">$1</span>'
+                    );
                 }
             }
-            // 顯示所有日記：套用 .diary-card 類別實現淺灰色圓角方塊效果
-            // 建立圓角卡片容器
+
             const entryDiv = document.createElement('div');
-            entryDiv.className = 'diary-card'; // 套用 CSS 樣式
-            entryDiv.innerHTML = `<strong>${date}</strong><br>${content}`;
+            entryDiv.className = 'diary-card';
+
+            const dateStrong = document.createElement('strong');
+            dateStrong.textContent = date;
+            entryDiv.appendChild(dateStrong);
+            entryDiv.appendChild(document.createElement('br'));
+
+            const contentSpan = document.createElement('span');
+            contentSpan.innerHTML = safeHtmlContent;
+            entryDiv.appendChild(contentSpan);
+
             fragment.appendChild(entryDiv);
 
-            allContentString += `${date}, ${diaries[date]}\n`;
+            allContentString += `${date}, ${rawContent}\n`;
         });
 
+        const statsP = document.createElement('p');
+        const statsStrong = document.createElement('strong');
         if (searchTerm) {
-            statsEl.innerHTML = `<p><strong>搜尋統計：找到 ${keys.length} 篇日記，關鍵字「${searchTerm}」共出現 ${matchCount} 次。</strong></p>`;
+            statsStrong.textContent = `搜尋統計：找到 ${keys.length} 篇日記，關鍵字「${searchTerm}」共出現 ${matchCount} 次。`;
         } else {
-            statsEl.innerHTML = `<p><strong>總計：共 ${keys.length} 篇日記。</strong></p>`;
+            statsStrong.textContent = `總計：共 ${keys.length} 篇日記。`;
         }
+        statsP.appendChild(statsStrong);
+        statsEl.appendChild(statsP);
 
         resultsArea.appendChild(fragment);
 
-        copyBtn.onclick = () => {
-            navigator.clipboard.writeText(allContentString).then(() => {
+        copyBtn.onclick = async () => {
+            try {
+                await copyTextToClipboard(allContentString);
                 alert('所有日記內容已複製到剪貼簿！');
-            }).catch(err => {
+            } catch (err) {
                 console.error('複製失敗: ', err);
-            });
+                alert('複製失敗，請手動選取複製。');
+            }
         };
     }
 
@@ -400,7 +490,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // 匯出日記成 日記.txt（倒序：最新日期在第一行）
+    // 匯出日記成 日記.txt（倒序：最新日期在第一行，保留多行內容）
     async function exportDiariesToFile() {
         const diaries = await getAllDiaries();
         const keys = Object.keys(diaries).sort().reverse();
@@ -409,10 +499,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             return false;
         }
 
-        let fileContent = '';
-        keys.forEach(date => {
-            fileContent += `${date}, ${diaries[date]}\n`;
-        });
+        const fileContent = keys
+            .map(date => `${date}, ${diaries[date]}`)
+            .join('\n') + '\n';
 
         const blob = new Blob([fileContent], { type: 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -442,7 +531,46 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    // 全部匯入（含安全備份詢問、格式過濾、重複日期合併為【】）
+    // 解析支援多行斷行的純文字檔（方案 A）
+    function parseDiaryTextMultiLine(text) {
+        const lines = text.split(/\r?\n/);
+        const parsedMap = new Map();
+        const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+        let currentDate = null;
+        let skippedOrphanLines = 0;
+
+        for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            if (!line.trim()) continue;
+
+            const firstCommaIndex = line.indexOf(',');
+            const candidateDate = firstCommaIndex !== -1
+                ? line.slice(0, firstCommaIndex).trim()
+                : '';
+
+            if (dateRegex.test(candidateDate)) {
+                currentDate = candidateDate;
+                const content = line.slice(firstCommaIndex + 1).trim();
+
+                if (parsedMap.has(currentDate)) {
+                    const prev = parsedMap.get(currentDate);
+                    parsedMap.set(currentDate, content ? `${prev}【${content}】` : prev);
+                } else {
+                    parsedMap.set(currentDate, content);
+                }
+            } else if (currentDate) {
+                const prev = parsedMap.get(currentDate);
+                const trimmedLine = line.trim();
+                parsedMap.set(currentDate, prev ? `${prev}\n${trimmedLine}` : trimmedLine);
+            } else {
+                skippedOrphanLines++;
+            }
+        }
+
+        return { parsedMap, skippedOrphanLines };
+    }
+
+    // 全部匯入（含安全備份詢問、方案 A 多行解析、同檔/跨檔【】合併、單一提交批次寫入）
     if (importBtn && importFile) {
         importBtn.addEventListener('click', () => {
             importFile.click();
@@ -452,7 +580,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const file = event.target.files[0];
             if (!file) return;
 
-            const confirmImport = confirm('匯入會覆蓋現有資料。是否先匯出舊資料為「日記.txt」再進行匯入？');
+            const confirmImport = confirm('匯入會合併/覆蓋現有資料。是否先匯出舊資料為「日記.txt」再進行匯入？');
 
             try {
                 if (confirmImport) {
@@ -465,50 +593,46 @@ document.addEventListener('DOMContentLoaded', async () => {
                     }
                 }
 
-                const reader = new FileReader();
-                reader.onload = async (e) => {
-                    try {
-                        const text = e.target.result;
-                        const lines = text.split(/\r?\n/);
-                        let count = 0;
+                const text = await new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = e => resolve(e.target.result);
+                    reader.onerror = () => reject(reader.error);
+                    reader.readAsText(file, 'UTF-8');
+                });
 
-                        const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+                const { parsedMap, skippedOrphanLines } = parseDiaryTextMultiLine(text);
 
-                        for (let line of lines) {
-                            if (!line.trim()) continue;
+                if (parsedMap.size === 0) {
+                    alert('檔案中找不到任何符合 YYYY-MM-DD 格式的日記。');
+                    return;
+                }
 
-                            const firstCommaIndex = line.indexOf(',');
-                            if (firstCommaIndex !== -1) {
-                                const dateStr = line.substring(0, firstCommaIndex).trim();
-                                const content = line.substring(firstCommaIndex + 1).trim();
+                const existingDiaries = await getAllDiaries();
+                const finalMap = new Map();
 
-                                if (dateRegex.test(dateStr)) {
-                                    const existingContent = await getDiary(dateStr);
-
-                                    if (existingContent) {
-                                        const mergedContent = `${existingContent}【${content}】`;
-                                        await saveDiaryEntryToDB(dateStr, mergedContent);
-                                    } else {
-                                        await saveDiaryEntryToDB(dateStr, content);
-                                    }
-                                    count++;
-                                }
-                            }
-                        }
-
-                        await renderCalendar();
-                        alert(`匯入完成！共處理了 ${count} 筆符合格式的日記。`);
-                    } catch (error) {
-                        console.error('匯入解析失敗:', error);
-                        alert('檔案格式錯誤或匯入失敗！');
-                    } finally {
-                        importFile.value = '';
+                for (const [dateStr, importedContent] of parsedMap.entries()) {
+                    const existingContent = existingDiaries[dateStr];
+                    if (existingContent) {
+                        const merged = importedContent
+                            ? `${existingContent}【${importedContent}】`
+                            : existingContent;
+                        finalMap.set(dateStr, merged);
+                    } else {
+                        finalMap.set(dateStr, importedContent);
                     }
-                };
-                reader.readAsText(file, 'UTF-8');
+                }
+
+                await batchSaveDiariesToDB(finalMap);
+                await renderCalendar();
+
+                const skipMsg = skippedOrphanLines > 0
+                    ? `（另有 ${skippedOrphanLines} 行在首筆日期前被略過）`
+                    : '';
+                alert(`匯入完成！共處理了 ${finalMap.size} 個日期的日記${skipMsg}。`);
             } catch (error) {
-                console.error('匯入流程錯誤:', error);
-                alert('匯入過程發生錯誤！');
+                console.error('匯入解析或寫入失敗:', error);
+                alert('檔案格式錯誤或匯入失敗，資料庫未做部分寫入。');
+            } finally {
                 importFile.value = '';
             }
         });

@@ -71,52 +71,75 @@
     </div>
 
     <script>
-        window.addEventListener('load', function () {
-            var btnSave = document.getElementById('addPWA')
-            var savedPrompt
-            // 註冊serviceWorker
-            if ('serviceWorker' in navigator) {
-                navigator.serviceWorker.register(
-                    // Github路徑
-                    '/pwa_by/pwabuilder-sw.js',
-                    { scope: '/pwa_by/' }
-                )
-                    .then(function (registration) {
-                        console.log('ServiceWorker registration successful with scope:', registration.scope)
-                        // alert('安裝成功')
-                    }).catch(function (err) {
-                        console.log('ServiceWorker registration failed:', err)
-                        // alert('安裝失敗，請重新安裝')
-                    })
+        /**
+         * 3. PWA 安裝與 Service Worker 註冊（零延遲、完整防呆版）
+         */
+        let savedPrompt = null;
+
+        // 第一時間監聽 beforeinstallprompt，不等待 load 事件
+        window.addEventListener('beforeinstallprompt', (e) => {
+            e.preventDefault();
+            savedPrompt = e;
+
+            const btnSave = document.getElementById('addPWA');
+            if (btnSave) {
+                btnSave.removeAttribute('disabled');
             }
-            // 安裝按鈕
-            window.addEventListener('beforeinstallprompt', function (e) {
-                e.preventDefault()
-                btnSave.removeAttribute('disabled')
-                savedPrompt = e
-                // 我設定true
-                return true
-                // return false
-            })
-            // 安裝按鈕
-            btnSave.addEventListener('click', function () {
-                if (savedPrompt !== undefined) {
-                    savedPrompt.prompt()
+        });
 
-                    savedPrompt.userChoice.then(function (result) {
+        // 安裝完成後自動清空並停用按鈕
+        window.addEventListener('appinstalled', () => {
+            savedPrompt = null;
+            const btnSave = document.getElementById('addPWA');
+            if (btnSave) {
+                btnSave.setAttribute('disabled', 'true');
+            }
+            console.log('PWA 已成功安裝');
+        });
 
-                        if (result.outcome == 'dismissed') {
-                            // alert('使用者關閉主營幕')
-                            console.log('User dismissed homescreen install')
-                        } else {
-                            // alert('使用者加入主營幕')
-                            console.log('User added to homescreen')
-                        }
-                        savedPrompt = null
-                    })
+        // 初始化 PWA 按鈕與註冊 Service Worker
+        const initPWA = () => {
+            const btnSave = document.getElementById('addPWA');
+
+            if (btnSave) {
+                if (savedPrompt) {
+                    btnSave.removeAttribute('disabled');
                 }
-            })
-        })
+
+                btnSave.addEventListener('click', async () => {
+                    if (!savedPrompt) return;
+
+                    savedPrompt.prompt();
+                    const { outcome } = await savedPrompt.userChoice;
+
+                    if (outcome === 'dismissed') {
+                        console.log('使用者取消安裝');
+                    } else {
+                        console.log('使用者已加入主畫面');
+                    }
+
+                    savedPrompt = null;
+                    btnSave.setAttribute('disabled', 'true');
+                });
+            }
+
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('/pwa_by/pwabuilder-sw.js', { scope: '/pwa_by/' })
+                    .then((registration) => {
+                        console.log('ServiceWorker 註冊成功，範圍：', registration.scope);
+                    })
+                    .catch((err) => {
+                        console.error('ServiceWorker 註冊失敗：', err);
+                    });
+            }
+        };
+
+        // 確保即使腳本晚於 DOMContentLoaded 載入也能正常執行
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', initPWA);
+        } else {
+            initPWA();
+        }
     </script>
 
     <script src="g10.js"></script>
